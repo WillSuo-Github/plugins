@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -111,5 +112,50 @@ test("the earliest conversation is still resumable after parking 40 conversation
     const b = await start({ clockStart: a.clock.now() })
     await assertResumes(b, history, first.sessionId)
     assert.equal(entries().length, 40)
+  })
+})
+
+test("matching a long live history does not serialize all its rows at once", async () => {
+  // Count individual stringify results inside the bridge's isolated VM.
+  const kit = await createBridgeKit({ indexTransform: source => source + `
+    export function measureHistoryMatch(expected, actual) {
+      const stringify = JSON.stringify
+      let largest = 0
+      try {
+        JSON.stringify = (...args) => {
+          const s = stringify(...args)
+          largest = Math.max(largest, s?.length || 0)
+          return s
+        }
+        const matches = Proc.prototype.matchesHistory.call({ expectedMessages: expected }, actual)
+        return { matches, largest }
+      } finally {
+        JSON.stringify = stringify
+      }
+    }` })
+  try {
+    const text = "x".repeat(32 * 1024)
+    const rows = Array.from({ length: 128 }, (_, i) => ({
+      role: i % 2 ? "assistant" : "user", content: text + i,
+    }))
+    const { matches, largest } = kit.module.measureHistoryMatch(rows, structuredClone(rows))
+    assert.ok(matches)
+    assert.ok(largest < 2 * text.length, `materialized a ${largest}-character string for 128 rows`)
+  } finally {
+    await kit.dispose()
+  }
+})
+
+test("parked history digests keep the previous canonical JSON format", async () => {
+  await withSharedState(async (start, entries) => {
+    const kit = await start()
+    const text = 'quotes " and newline\n羽'
+    await complete(kit, opening(text), FIRST_REPLY)
+    const rows = [ [ "user", text ], [ "assistant", FIRST_REPLY ] ].map(([role, value]) => ({
+      content: [{ text: value, type: "text" }], role,
+    }))
+    const oldDigest = createHash("sha256").update(JSON.stringify(rows)).digest("hex")
+    assert.equal(entries()[0].historyHash, oldDigest)
+    assert.equal(entries()[0].historyHashSansInputs, oldDigest)
   })
 })
